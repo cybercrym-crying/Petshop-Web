@@ -12,7 +12,30 @@ from django.db.models.functions import Concat
 from django.contrib.auth.models import AbstractUser, UserManager
 from abc import abstractmethod, ABC
 
+from common.models import Registry
+
 AVATAR_TONES = 6
+
+# OOP / SOLID (I): interface kecil, tiap peran hanya mewarisi yang dibutuhkan.
+class OrderHandler(ABC):
+    """Peran yang menangani order barang."""
+
+    @abstractmethod
+    def handled_orders(self, user): ...
+
+
+class StatsProvider(ABC):
+    """Peran yang menampilkan kartu statistik di profil pegawai."""
+
+    @abstractmethod
+    def statistic_cards(self, agg) -> list[dict]: ...
+
+
+class BookingHandler(ABC):
+    """Peran yang menangani booking jasa layanan hewan."""
+
+    @abstractmethod
+    def handled_bookings(self, user): ...
 
 
 # OOP: ABSTRAKSI - RoleBehavior mendefinisikan "apa" yang dimiliki setiap peran
@@ -32,26 +55,13 @@ class RoleBehavior(ABC):
     def can_access_admin(self) -> bool: ...
 
     @abstractmethod
-    def handled_orders(self, user): ...
-
-    @abstractmethod
-    def statistic_cards(self, agg) -> list[dict]: ...
-
-    @abstractmethod
     def summary(self, user) -> str: ...
-
-    # "orders" = pekerjaan peran ini berupa order barang; "bookings" = booking jasa.
-    work_kind = "orders"
-
-    def handled_bookings(self, user):
-        ServiceBooking = apps.get_model("service", "ServiceBooking")
-        return ServiceBooking.objects.none()
 
 
 # OOP: PEWARISAN + POLIMORFISME - AdminRole, CourierRole, CashierRole, GroomerRole,
 # CustomerRole mewarisi
 # RoleBehavior dan menjawab method yang sama dengan cara berbeda.
-class AdminRole(RoleBehavior):
+class AdminRole(RoleBehavior, OrderHandler, StatsProvider):
     code = "ADMIN"
     label = "Admin"
     badge_class = "role-admin"
@@ -90,7 +100,7 @@ class SuperAdminRole(AdminRole):
     badge_icon = "bi-stars"
 
 
-class CourierRole(RoleBehavior):
+class CourierRole(RoleBehavior, OrderHandler, StatsProvider):
     code = "KURIR"
     label = "Kurir"
     badge_class = "role-courier"
@@ -130,7 +140,7 @@ class CashierRole(AdminRole):
         return False
 
 
-class GroomerRole(RoleBehavior):
+class GroomerRole(RoleBehavior, BookingHandler, StatsProvider):
     """Groomer: mengerjakan booking jasa layanan hewan, bukan order barang."""
 
     code = "GROOMER"
@@ -139,14 +149,9 @@ class GroomerRole(RoleBehavior):
     badge_icon = "bi-scissors"
     summary_icon = "bi-heart-pulse"
     dashboard_url_name = "service:groomer_dashboard"
-    work_kind = "bookings"
 
     def can_access_admin(self):
         return False
-
-    def handled_orders(self, user):
-        Order = apps.get_model("transaction", "Order")
-        return Order.objects.none()
 
     def handled_bookings(self, user):
         ServiceBooking = apps.get_model("service", "ServiceBooking")
@@ -173,30 +178,21 @@ class CustomerRole(RoleBehavior):
     def can_access_admin(self):
         return False
 
-    def handled_orders(self, user):
-        Order = apps.get_model("transaction", "Order")
-        return Order.objects.none()
-
-    def statistic_cards(self, agg):
-        return []
-
     def summary(self, user):
         return ""
 
 
 # OOP: POLIMORFISME  user.role_behavior mengembalikan objek peran yang sesuai,
 # pemanggil tidak perlu if role == "ADMIN" / "KURIR" / "GROOMER".
-ROLE_REGISTRY = {
-    cls.code: cls()
-    for cls in (
-        SuperAdminRole,
-        AdminRole,
-        CourierRole,
-        CashierRole,
-        GroomerRole,
-        CustomerRole,
-    )
-}
+ROLE_REGISTRY: Registry[RoleBehavior] = Registry.of(
+    "Peran",
+    SuperAdminRole,
+    AdminRole,
+    CourierRole,
+    CashierRole,
+    GroomerRole,
+    CustomerRole,
+)
 DEFAULT_ROLE = ROLE_REGISTRY[CustomerRole.code]
 
 
@@ -210,12 +206,12 @@ class Role(models.TextChoices):
 
 
 # Peran pegawai (boleh dipilih di form "Tambah Pegawai"); CUSTOMER bukan pegawai.
-STAFF_ROLES = (Role.SUPERADMIN, Role.ADMIN, Role.COURIER, Role.CASHIER, Role.GROOMER)
+STAFF_ROLES: tuple[Role, ...] = (Role.SUPERADMIN, Role.ADMIN, Role.COURIER, Role.CASHIER, Role.GROOMER)
 # Peran tingkat admin. Hanya Super Admin yang boleh membuat/mengubah akun ini.
-ADMIN_ROLES = (Role.SUPERADMIN, Role.ADMIN)
+ADMIN_ROLES: tuple[Role, ...] = (Role.SUPERADMIN, Role.ADMIN)
 # Peran yang boleh didaftarkan sendiri lewat situs (aktif setelah disetujui admin).
 # Staf lain (kasir, groomer) hanya dibuat Admin/Super Admin lewat Kelola Akun.
-SELF_REGISTER_ROLES = (Role.COURIER,)
+SELF_REGISTER_ROLES: tuple[Role, ...] = (Role.COURIER,)
 
 
 class Approval(models.TextChoices):
@@ -224,7 +220,7 @@ class Approval(models.TextChoices):
     REJECTED = "DITOLAK", _("Ditolak")
 
 # Peran yang boleh membuat & mengelola transaksi kasir (POS).
-POS_ROLES = (Role.SUPERADMIN, Role.ADMIN, Role.CASHIER)
+POS_ROLES: tuple[Role, ...] = (Role.SUPERADMIN, Role.ADMIN, Role.CASHIER)
 # Nama pengguna akun sistem untuk pembeli kasir tanpa akun.
 WALK_IN_USERNAME = "pelanggan_umum"
 
