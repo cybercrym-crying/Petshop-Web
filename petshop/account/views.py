@@ -11,7 +11,15 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.contrib.auth import get_user_model
-from .models import STAFF_ROLES, Approval, Customer, Role
+from .models import (
+    STAFF_ROLES,
+    Approval,
+    BookingHandler,
+    Customer,
+    OrderHandler,
+    Role,
+    StatsProvider,
+)
 from .form import CustomerForm, LoginForm, EmployeeForm, RegisterForm, StaffRegisterForm
 from .decorators import roleRequired
 from . import dashboard
@@ -341,7 +349,9 @@ def employee_profile(request, pk):
     behavior = emp.role_behavior
     is_courier = behavior.code == Role.COURIER
     recent_orders, recent_bookings = [], []
-    if behavior.work_kind == "bookings":
+    # SOLID (I): cek kemampuan peran, bukan memanggil method ke semua peran.
+    if isinstance(behavior, BookingHandler):
+        work_kind = "bookings"
         jobs = behavior.handled_bookings(emp)
         agg = jobs.aggregate(
             total=Count("pk"),
@@ -351,7 +361,8 @@ def employee_profile(request, pk):
         recent_bookings = list(
             jobs.select_related("customer", "service").order_by("-schedule")[:5]
         )
-    else:
+    elif isinstance(behavior, OrderHandler):
+        work_kind = "orders"
         handled = behavior.handled_orders(emp)
         agg = handled.aggregate(
             total=Count("pk"),
@@ -360,6 +371,10 @@ def employee_profile(request, pk):
             delivered=Count("pk", filter=Q(order_status=OrderStatus.DELIVERED)),
         )
         recent_orders = list(handled.select_related("customer").order_by("-date")[:5])
+    else:
+        work_kind = "orders"
+        agg = {}
+    stats = behavior.statistic_cards(agg) if isinstance(behavior, StatsProvider) else []
     return render(
         request,
         "account/employee_profile.html",
@@ -367,8 +382,8 @@ def employee_profile(request, pk):
             "emp": emp,
             "is_courier": is_courier,
             "is_self": emp == request.user,
-            "stats": behavior.statistic_cards(agg),
-            "work_kind": behavior.work_kind,
+            "stats": stats,
+            "work_kind": work_kind,
             "recent_orders": recent_orders,
             "recent_bookings": recent_bookings,
             "staff_roles": _assignable_roles(request.user),

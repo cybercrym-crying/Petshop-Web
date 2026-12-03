@@ -4,7 +4,7 @@ from django.utils.translation import gettext_lazy as _
 from django.db import models, transaction
 from django.utils import timezone
 from common.exceptions import PetshopError
-from common.models import TimeStampedModel
+from common.models import Registry, TimeStampedModel
 
 
 class Category(models.Model):
@@ -92,14 +92,13 @@ class StockOut(StockMovement):
         return product.stock - quantity
 
 
-MOVEMENT_REGISTRY = {cls.code: cls() for cls in (StockIn, StockOut)}
+MOVEMENT_REGISTRY: Registry[StockMovement] = Registry.of(
+    "Jenis mutasi", StockIn, StockOut
+)
 
 
-def get_movement(code):
-    try:
-        return MOVEMENT_REGISTRY[code]
-    except KeyError:
-        raise ValueError(f"Jenis mutasi '{code}' tidak dikenal.")
+def get_movement(code: str) -> StockMovement:
+    return MOVEMENT_REGISTRY[code]
 
 
 class ProductQuerySet(models.QuerySet):

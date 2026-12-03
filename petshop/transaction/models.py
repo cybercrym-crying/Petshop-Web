@@ -9,7 +9,7 @@ from django.utils import timezone
 from django.conf import settings
 from product.models import Product, MutationType, InsufficientStock
 from common.exceptions import PetshopError
-from common.models import TimeStampedModel
+from common.models import Registry, TimeStampedModel
 from abc import ABC, abstractmethod
 
 UNPAID_GRACE = timedelta(hours=1)  # batas toleransi transfer belum dibayar
@@ -112,12 +112,12 @@ class Mixed(Transfer):
     code = "CAMPURAN"
 
 
-PAYMENT_REGISTRY = {
-    payment_class.code: payment_class() for payment_class in (Cash, Transfer, Qris, Mixed)
-}
+PAYMENT_REGISTRY: Registry[Payment] = Registry.of(
+    "Metode pembayaran", Cash, Transfer, Qris, Mixed
+)
 
 
-def get_payment(code):
+def get_payment(code: str) -> Payment:
     return PAYMENT_REGISTRY[code]
 
 
@@ -177,6 +177,71 @@ class OrderChannel(models.TextChoices):
 
 
 ONLINE_MAX_QTY = 99  # batas wajar per barang untuk satu pesanan online
+
+# ---------------------------------------------------------------------------
+# SOLID (D): logika pembatalan bergantung pada abstraksi, bukan kelas konkret.
+# ---------------------------------------------------------------------------
+class Notifier(ABC):
+    @abstractmethod
+    def send(self, user, title, message, url): ...
+
+
+class ActivityRecorder(ABC):
+    @abstractmethod
+    def record(self, order, action, detail=""): ...
+
+
+class DbNotifier(Notifier):
+    """Implementasi sekarang: simpan notifikasi ke database."""
+
+    def send(self, user, title, message, url):
+        from store.models import Notification
+
+        Notification.send(user, title, message, url)
+
+
+class DbActivityRecorder(ActivityRecorder):
+    """Implementasi sekarang: simpan log aktivitas ke database."""
+
+    def record(self, order, action, detail=""):
+        from store.models import ActivityLog
+
+        ActivityLog.record(order, action, detail=detail)
+
+
+# ---------------------------------------------------------------------------
+# SOLID (S): satu kelas, satu tanggung jawab.
+# ---------------------------------------------------------------------------
+class OrderCanceller:
+    """Hanya mengubah status pesanan."""
+
+    def cancel(self, order, reason):
+        order.cancel(reason=reason)
+
+
+class OrderAuditor:
+    """Hanya mencatat aktivitas pembatalan."""
+
+    def __init__(self, recorder: ActivityRecorder = None):
+        self.recorder = recorder or DbActivityRecorder()
+
+    def record(self, order, reason):
+        self.recorder.record(order, "Dibatalkan otomatis", detail=reason)
+
+
+class OrderNotifier:
+    """Hanya mengirim notifikasi pembatalan."""
+
+    def __init__(self, notifier: Notifier = None):
+        self.notifier = notifier or DbNotifier()
+
+    def notify(self, order):
+        self.notifier.send(
+            order.customer,
+            f"Pesanan #{order.pk} dibatalkan",
+            "Batas waktu transfer sudah lewat. Silakan pesan ulang bila masih berminat.",
+            "/pesanan-saya/",
+        )
 
 
 class Order(models.Model):
@@ -319,7 +384,7 @@ class Order(models.Model):
         "account.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
     )
 
-    _ALLOWED_TRANSITIONS = {
+    _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
         OrderStatus.PENDING: {OrderStatus.CONFIRMED, OrderStatus.CANCELLED},
         OrderStatus.CONFIRMED: {
             OrderStatus.ON_DELIVERY,
@@ -455,14 +520,12 @@ class Order(models.Model):
         )
 
     @classmethod
-    def cancel_expired(cls):
-        """Batalkan transfer yang lewat batas bayar tanpa bukti; stok dikembalikan.
+    def cancel_expired(cls, canceller=None, auditor=None, notifier=None):
+        """Batalkan order transfer yang lewat batas bayar; kembalikan jumlahnya.
 
-        Dipanggil dari halaman staf/pelanggan (tanpa cron) dan dari perintah
-        `python manage.py cancel_expired_orders`. Mengembalikan jumlah yang dibatalkan.
+        Dependency boleh dikirim lewat parameter (mis. objek palsu saat tes);
+        kalau kosong dipakai implementasi bawaan, jadi pemanggil lama tetap jalan.
         """
-        from store.models import ActivityLog, Notification
-
         expired = cls.objects.filter(
             models.Q(payment_proof="") | models.Q(payment_proof__isnull=True),
             payment_method=PaymentMethod.TRANSFER,
@@ -470,24 +533,24 @@ class Order(models.Model):
             order_status__in=(OrderStatus.PENDING, OrderStatus.CONFIRMED),
             payment_due_at__lt=timezone.now(),
         )
+        canceller = canceller or OrderCanceller()
+        auditor = auditor or OrderAuditor()
+        notifier = notifier or OrderNotifier()
+        reason = "Lewat batas waktu pembayaran"
+
         count = 0
         for order in expired.select_related("customer"):
             try:
-                order.cancel(reason="Lewat batas waktu pembayaran")
+                canceller.cancel(order, reason)
             except InvalidTransition:
                 continue
-            ActivityLog.record(order, "Dibatalkan otomatis", detail="Lewat batas waktu pembayaran")
-            Notification.send(
-                order.customer,
-                f"Pesanan #{order.pk} dibatalkan",
-                "Batas waktu transfer sudah lewat. Silakan pesan ulang bila masih berminat.",
-                "/pesanan-saya/",
-            )
+            auditor.record(order, reason)
+            notifier.notify(order)
             count += 1
         return count
 
-    # OOP: ENKAPSULASI dan POLIFORM siap dikirim atau belum ditentukan
-    # Order bersama Payment-nya, bukan string "cod"/"paid" di view.
+    # OOP: ENKAPSULASI dan POLIMORFISME  siap dikirim atau belum ditentukan
+    # oleh Order bersama Payment-nya, bukan string "cod"/"paid" di view.
     @property
     def is_ready_to_ship(self):
         return self.order_status == OrderStatus.CONFIRMED and (
